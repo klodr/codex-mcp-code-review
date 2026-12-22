@@ -2,10 +2,12 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import subprocess
+import sys
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from mcp_code_review.review import ReviewResult, parse_review_output
 from mcp_code_review.review_prompts import (
@@ -13,7 +15,7 @@ from mcp_code_review.review_prompts import (
     build_full_repo_review_prompt,
     build_uncommitted_changes_review_prompt,
 )
-from mcp_code_review.spawn_guard import SPAWN_GUARD_CONFIG_ASSIGNMENT
+from mcp_code_review.spawn_guard import spawn_guard_env
 
 
 class AppServerError(RuntimeError):
@@ -35,7 +37,11 @@ BANNED_APP_SERVER_FEATURES = (
     "enable_fanout",
 )
 MCP_DISABLED_ERROR_TEXT = "spawned codex attempted MCP tool call; MCP servers must stay disabled"
+FEATURE_BAN_ERROR_TEXT = "codex did not apply the feature ban"
+FEATURE_PROBE_TIMEOUT_SECONDS = 30
 _PREFER_PROCESS_MODE = False
+# Removed features already named on stderr: reviews start many app-servers, say it once.
+_REPORTED_REMOVED_FEATURES: set[str] = set()
 
 # Codex's `read-only` sandbox only forbids *writes*: on macOS (Seatbelt) and Linux
 # (Landlock) it still lets every shell command the model runs read the whole disk
@@ -168,6 +174,8 @@ def build_app_server_env(
 ) -> Dict[str, str]:
     env = dict(os.environ if base is None else base)
     env.update(GIT_ISOLATION_ENV)
+    # Spawn guard: a review server found below this app-server refuses to start.
+    env.update(spawn_guard_env())
     for key in [k for k in env if k.startswith("GIT_CONFIG_KEY_") or k.startswith("GIT_CONFIG_VALUE_")]:
         del env[key]
     env.pop("GIT_CONFIG_COUNT", None)
@@ -219,6 +227,8 @@ def should_fallback_to_process_mode(error: Exception) -> bool:
             return False
         if PERMISSION_PROFILE_ERROR_TEXT in message:
             return False
+        if FEATURE_BAN_ERROR_TEXT in message:
+            return False
         if "codex review timed out after" in message.lower():
             return False
     return True
@@ -238,8 +248,135 @@ def timeout_error(timeout_seconds: int) -> AppServerError:
     return AppServerError(f"codex review timed out after {timeout_seconds}s")
 
 
-def build_disabled_feature_assignments(features: tuple[str, ...]) -> List[str]:
+def build_disabled_feature_assignments(features: Sequence[str]) -> List[str]:
     return [f"features.{feature}=false" for feature in features]
+
+
+_FEATURE_LINE = re.compile(r"^([a-z][a-z0-9_]*)\s+.*\s(true|false)$")
+
+
+def parse_feature_states(raw: str) -> Dict[str, bool]:
+    """`codex features list` output (`name  stage  enabled` per line) as {name: enabled}."""
+    states: Dict[str, bool] = {}
+    for line in raw.splitlines():
+        match = _FEATURE_LINE.match(line.strip())
+        if match:
+            states[match.group(1)] = match.group(2) == "true"
+    return states
+
+
+async def _run_feature_probe(
+    codex_bin: str, overrides: Sequence[str], env: Optional[Dict[str, str]]
+) -> tuple[int, str, str]:
+    command = [codex_bin]
+    for assignment in overrides:
+        command.extend(["-c", assignment])
+    command.extend(["features", "list"])
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except OSError as exc:
+        raise AppServerError(f"{FEATURE_BAN_ERROR_TEXT}: failed to launch `codex features list`") from exc
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=FEATURE_PROBE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        process.kill()
+        await process.wait()
+        raise AppServerError(f"{FEATURE_BAN_ERROR_TEXT}: `codex features list` timed out") from exc
+    return (
+        process.returncode if process.returncode is not None else -1,
+        stdout.decode("utf-8", errors="ignore"),
+        stderr.decode("utf-8", errors="ignore").strip(),
+    )
+
+
+def _is_unknown_field_error(stderr_text: str, key: str) -> bool:
+    # Codex 0.179: "unknown configuration field `features.spawn_csv` for -c/--config".
+    lowered = stderr_text.lower()
+    return "unknown" in lowered and key.lower() in lowered
+
+
+async def resolve_banned_features(
+    codex_bin: str,
+    env: Optional[Dict[str, str]] = None,
+    features: Sequence[str] = BANNED_APP_SERVER_FEATURES,
+) -> List[str]:
+    """The entries of `features` that can be banned with this Codex, checked against it.
+
+    Codex refuses every `-c features.<name>=false` whose name it does not know
+    (Codex 0.179: "unknown configuration field"), and that makes `codex app-server`
+    exit before serving anything. Each feature is therefore tried on `codex features
+    list`, which loads the same overrides and reports the resulting state:
+
+    - accepted: the feature is banned; and when the baseline `features list` shows the
+      feature, the listing run with the override must report it disabled, otherwise
+      Codex did not apply the ban (e.g. pinned by a managed configuration) or its
+      output cannot be read, and starting is refused;
+    - refused as an unknown field and absent from `features list`: the feature no
+      longer exists in this Codex (renamed or removed), so there is nothing left to
+      ban. It is dropped and reported on stderr;
+    - refused for any other reason, or listed by `features list`: the feature may
+      exist and cannot be disabled. Starting is refused rather than leaving it on.
+
+    `features list` alone is not a safe oracle: it omits aliases that `-c` still
+    accepts (`collab`, `memory_tool`), so acceptance by `-c` decides; the listing and
+    the error text only tell a removed feature from one that cannot be disabled. A
+    Codex that words its error differently makes the server refuse to start with the
+    message Codex gave, never run with a feature left on.
+    """
+    base_code, base_out, base_err = await _run_feature_probe(codex_bin, [], env)
+    if base_code != 0:
+        details = f": {base_err}" if base_err else ""
+        raise AppServerError(f"{FEATURE_BAN_ERROR_TEXT}: `codex features list` exited with {base_code}{details}")
+    known = parse_feature_states(base_out)
+    if not known:
+        raise AppServerError(f"{FEATURE_BAN_ERROR_TEXT}: cannot read `codex features list` output")
+
+    names = list(dict.fromkeys(features))
+    outcomes = await asyncio.gather(
+        *(_run_feature_probe(codex_bin, build_disabled_feature_assignments([name]), env) for name in names),
+        return_exceptions=True,
+    )
+    banned: List[str] = []
+    removed: List[str] = []
+    for name, outcome in zip(names, outcomes):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        code, out, err = outcome
+        if code == 0:
+            # Only a feature the baseline listed must be reported again: an alias that
+            # `-c` accepts but the list omits (collab, memory_tool) has no row to check.
+            state = parse_feature_states(out).get(name)
+            if state is True or (state is None and name in known):
+                reported = "still enabled" if state else "not reported (unreadable `features list` output)"
+                raise AppServerError(
+                    f"{FEATURE_BAN_ERROR_TEXT}: feature {name!r} is {reported} after "
+                    f"`-c features.{name}=false`; refusing to start"
+                )
+            banned.append(name)
+        elif name not in known and _is_unknown_field_error(err, f"features.{name}"):
+            removed.append(name)
+        else:
+            details = f": {err}" if err else ""
+            why = "is a known feature" if name in known else "was not reported as an unknown field"
+            raise AppServerError(
+                f"{FEATURE_BAN_ERROR_TEXT}: codex refused `features.{name}=false` but "
+                f"{name!r} {why}{details}; refusing to start"
+            )
+    new_removed = [name for name in removed if name not in _REPORTED_REMOVED_FEATURES]
+    if new_removed:
+        _REPORTED_REMOVED_FEATURES.update(new_removed)
+        print(
+            "codex-mcp-code-review: not banning feature(s) unknown to this codex "
+            f"(removed or renamed): {', '.join(new_removed)}",
+            file=sys.stderr,
+        )
+    return banned
 
 
 def parse_mcp_server_names(raw_json: str) -> List[str]:
@@ -312,13 +449,18 @@ def build_app_server_command(
     mcp_server_names: List[str],
     extra_config_overrides: Optional[List[str]] = None,
     extra_readable_paths: Optional[List[str]] = None,
+    banned_features: Optional[Sequence[str]] = None,
 ) -> List[str]:
+    # `banned_features` is what resolve_banned_features() found this Codex accepts;
+    # None means every feature of BANNED_APP_SERVER_FEATURES (a Codex that knows them all).
+    # The spawn guard marker is not an argument: it is set in the app-server's
+    # environment (build_app_server_env), as Codex refuses unknown `-c` keys.
     command = [codex_bin]
     if profile:
         command.extend(["-c", f"profile={profile}"])
-    for assignment in build_disabled_feature_assignments(BANNED_APP_SERVER_FEATURES):
+    features = BANNED_APP_SERVER_FEATURES if banned_features is None else banned_features
+    for assignment in build_disabled_feature_assignments(features):
         command.extend(["-c", assignment])
-    command.extend(["-c", SPAWN_GUARD_CONFIG_ASSIGNMENT])
     for name in mcp_server_names:
         command.extend(["-c", f"mcp_servers.{name}.enabled=false"])
     # Caller-supplied overrides come last so they take precedence over the
@@ -442,12 +584,14 @@ class AppServerClient:
         safe_directories = [path for path in (toplevel, common_dir and os.path.dirname(common_dir)) if path]
         env = build_app_server_env(user_env, excludes_file=excludes_file, safe_directories=safe_directories)
         mcp_server_names = await list_mcp_server_names_with_retry(codex_bin, profile=profile, env=env)
+        banned_features = await resolve_banned_features(codex_bin, env=env)
         cmd = build_app_server_command(
             codex_bin,
             profile,
             mcp_server_names,
             extra_config_overrides=extra_config_overrides,
             extra_readable_paths=readable,
+            banned_features=banned_features,
         )
         process = await asyncio.create_subprocess_exec(
             *cmd,
@@ -941,6 +1085,7 @@ __all__ = [
     "list_mcp_server_names_with_retry",
     "matches_thread_turn",
     "parse_mcp_server_names",
+    "resolve_banned_features",
     "timeout_error",
     "run_reviews",
     "resolve_cwd",
