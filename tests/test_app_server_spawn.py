@@ -1,14 +1,24 @@
+import asyncio
 import os
+import shlex
+import shutil
+import stat
 import subprocess
+import sys
 import tempfile
+import textwrap
 import tomllib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from mcp_code_review.app_server import (
+    AppServerClient,
     AppServerError,
     BANNED_APP_SERVER_FEATURES,
+    FEATURE_BAN_ERROR_TEXT,
     GIT_ISOLATION_ENV,
     MCP_DISABLED_ERROR_TEXT,
     MCP_SERVER_LIST_ATTEMPTS,
@@ -24,11 +34,18 @@ from mcp_code_review.app_server import (
     resolve_git_paths,
     resolve_global_excludes_file,
     list_mcp_server_names_with_retry,
+    parse_feature_states,
     parse_mcp_server_names,
+    resolve_banned_features,
     run_reviews,
     run_single_review,
+    should_fallback_to_process_mode,
 )
-from mcp_code_review.spawn_guard import SPAWN_GUARD_CONFIG_ASSIGNMENT
+from mcp_code_review.spawn_guard import (
+    LEGACY_SPAWN_GUARD_CONFIG_KEY,
+    SPAWN_GUARD_ENV_VALUE,
+    SPAWN_GUARD_ENV_VAR,
+)
 
 
 class TestAppServerSpawnConfig(unittest.TestCase):
@@ -48,7 +65,7 @@ class TestAppServerSpawnConfig(unittest.TestCase):
         with self.assertRaises(AppServerError):
             parse_mcp_server_names("{not json")
 
-    def test_build_app_server_command_disables_mcp_servers_and_sets_guard(self):
+    def test_build_app_server_command_disables_mcp_servers_and_banned_features(self):
         command = build_app_server_command(
             codex_bin="codex",
             profile="review",
@@ -72,9 +89,27 @@ class TestAppServerSpawnConfig(unittest.TestCase):
         )
         for feature in BANNED_APP_SERVER_FEATURES:
             self.assertIn(f"features.{feature}=false", command)
-        self.assertIn(SPAWN_GUARD_CONFIG_ASSIGNMENT, command)
+        # Codex 0.179 refuses unknown `-c` keys: the spawn guard is an environment marker.
+        self.assertFalse(any(LEGACY_SPAWN_GUARD_CONFIG_KEY in part for part in command))
+        self.assertFalse(any(SPAWN_GUARD_ENV_VAR in part for part in command))
         self.assertIn("mcp_servers.review.enabled=false", command)
         self.assertIn("mcp_servers.serena.enabled=false", command)
+
+    def test_build_app_server_command_bans_only_the_given_features(self):
+        command = build_app_server_command(
+            codex_bin="codex",
+            profile=None,
+            mcp_server_names=[],
+            banned_features=["apps", "collab"],
+        )
+        self.assertIn("features.apps=false", command)
+        self.assertIn("features.collab=false", command)
+        self.assertFalse(any(part.startswith("features.spawn_csv") for part in command))
+        self.assertEqual(sum(part.startswith("features.") for part in command), 2)
+
+    def test_build_app_server_command_without_any_ban(self):
+        command = build_app_server_command("codex", None, [], banned_features=[])
+        self.assertFalse(any(part.startswith("features.") for part in command))
 
     def test_build_app_server_command_restricts_reads_after_every_override(self):
         command = build_app_server_command(
@@ -136,6 +171,13 @@ class TestAppServerSpawnConfig(unittest.TestCase):
         self.assertNotIn("GIT_CONFIG_COUNT", env)
         self.assertNotIn("GIT_CONFIG_KEY_1", env)
         self.assertNotIn("GIT_CONFIG_VALUE_1", env)
+
+    def test_app_server_env_carries_the_spawn_guard_marker(self):
+        env = build_app_server_env({"PATH": "/usr/bin"})
+        self.assertEqual(env[SPAWN_GUARD_ENV_VAR], SPAWN_GUARD_ENV_VALUE)
+        # An inherited value (e.g. "0") cannot switch the marker off.
+        env = build_app_server_env({SPAWN_GUARD_ENV_VAR: "0"})
+        self.assertEqual(env[SPAWN_GUARD_ENV_VAR], SPAWN_GUARD_ENV_VALUE)
 
     def test_app_server_env_keeps_the_global_excludes_file(self):
         env = build_app_server_env({"PATH": "/usr/bin"}, excludes_file="/home/u/.config/git/ignore")
@@ -233,6 +275,261 @@ class TestGitPathsForReview(unittest.TestCase):
                 {"method": "item/completed", "params": {"item": {"type": "exitedReviewMode"}}}
             )
         )
+
+
+def _make_fake_codex(
+    directory, listed, refused=(), pinned=(), baseline_exit=0, garbage=False, garbage_with_overrides=False,
+    refused_otherwise=(),
+):
+    """A stand-in `codex` that only implements `[-c k=v]... features list`.
+
+    `listed`: {feature: (stage, enabled)} shown by `features list`;
+    `garbage`: unreadable output, always / only when overrides are given (`garbage_with_overrides`);
+    `refused`: features whose `-c features.<name>=...` is rejected as unknown (they may
+    or may not be listed, aliases accepted by `-c` but absent from the list are simply
+    not in `listed`); `refused_otherwise`: rejected for another reason; `pinned`: listed features that stay as they are whatever `-c` says.
+    """
+    config = {
+        "listed": {name: list(value) for name, value in listed.items()},
+        "refused": list(refused),
+        "pinned": list(pinned),
+        "baseline_exit": baseline_exit,
+        "garbage": garbage,
+        "garbage_with_overrides": garbage_with_overrides,
+        "refused_otherwise": list(refused_otherwise),
+    }
+    script = os.path.join(directory, "fake_codex.py")
+    path = os.path.join(directory, "codex")
+    with open(script, "w") as handle:
+        handle.write(
+            textwrap.dedent(
+                f"""\
+                import sys
+                config = {config!r}
+                args = sys.argv[1:]
+                overrides = []
+                while args[:1] == ["-c"]:
+                    overrides.append(args[1])
+                    args = args[2:]
+                if args != ["features", "list"]:
+                    sys.stderr.write("unexpected arguments\\n")
+                    sys.exit(64)
+                if not overrides and config["baseline_exit"]:
+                    sys.stderr.write("features list failed\\n")
+                    sys.exit(config["baseline_exit"])
+                states = config["listed"]
+                for override in overrides:
+                    key, _, value = override.partition("=")
+                    name = key[len("features."):]
+                    if name in config["refused"]:
+                        sys.stderr.write(
+                            "Error: unknown configuration field `%s` for -c/--config.\\n" % key
+                        )
+                        sys.exit(1)
+                    if name in config["refused_otherwise"]:
+                        sys.stderr.write("Error: features.%s is pinned by requirements.toml\\n" % name)
+                        sys.exit(1)
+                    if name in states and name not in config["pinned"]:
+                        states[name][1] = value == "true"
+                if config["garbage"] or (overrides and config["garbage_with_overrides"]):
+                    print("<<not a feature table>>")
+                else:
+                    for name, (stage, enabled) in states.items():
+                        print("%-40s %-18s %s" % (name, stage, "true" if enabled else "false"))
+                """
+            )
+        )
+    # A shell wrapper rather than a shebang on the interpreter: no limit on the path length.
+    with open(path, "w") as handle:
+        handle.write(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(script)} \"$@\"\n")
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+    return path
+
+
+# What Codex 0.179.0 reports for the features this server bans (checked by hand): `collab`
+# and `memory_tool` are accepted by `-c` but absent from the list, `spawn_csv` is unknown.
+CODEX_0179_LISTED = {
+    "apps": ("stable", True),
+    "multi_agent": ("deprecated", True),
+    "multi_agent_v2": ("stable", False),
+    "enable_fanout": ("removed", False),
+    "memories": ("stable", False),
+    "agent_message_board": ("under development", False),
+}
+
+
+class TestParseFeatureStates(unittest.TestCase):
+    def test_parses_name_stage_and_state(self):
+        raw = (
+            "apps                                     stable             true\n"
+            "apply_patch_freeform                     removed            false\n"
+            "code_mode_only_strict_3p_tools           under development  false\n"
+            "\n"
+        )
+        self.assertEqual(
+            parse_feature_states(raw),
+            {"apps": True, "apply_patch_freeform": False, "code_mode_only_strict_3p_tools": False},
+        )
+
+    def test_ignores_lines_that_are_not_feature_rows(self):
+        self.assertEqual(parse_feature_states("Error: boom\n<<not a feature table>>\n"), {})
+        self.assertEqual(parse_feature_states(""), {})
+
+
+class TestResolveBannedFeatures(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def _codex(self, **kwargs):
+        return _make_fake_codex(self._tmp.name, **kwargs)
+
+    async def test_keeps_accepted_features_aliases_included_and_drops_removed_ones(self):
+        codex = self._codex(listed=CODEX_0179_LISTED, refused=["spawn_csv"])
+        with patch("mcp_code_review.app_server._REPORTED_REMOVED_FEATURES", set()), patch("sys.stderr") as stderr:
+            banned = await resolve_banned_features(codex)
+            await resolve_banned_features(codex)
+        self.assertEqual(
+            banned,
+            ["apps", "collab", "multi_agent", "multi_agent_v2", "memory_tool", "enable_fanout"],
+        )
+        written = "".join(call.args[0] for call in stderr.write.call_args_list)
+        self.assertIn("spawn_csv", written)
+        self.assertNotIn("apps", written)
+        self.assertEqual(written.count("spawn_csv"), 1)  # named once, not at every start
+
+    async def test_bans_everything_when_codex_knows_every_feature(self):
+        listed = {name: ("stable", True) for name in BANNED_APP_SERVER_FEATURES}
+        self.assertEqual(
+            await resolve_banned_features(self._codex(listed=listed)),
+            list(BANNED_APP_SERVER_FEATURES),
+        )
+
+    async def test_a_feature_codex_cannot_disable_but_still_lists_is_an_error(self):
+        codex = self._codex(listed=CODEX_0179_LISTED, refused=["multi_agent"])
+        with self.assertRaises(AppServerError) as ctx:
+            await resolve_banned_features(codex)
+        self.assertIn(FEATURE_BAN_ERROR_TEXT, str(ctx.exception))
+        self.assertIn("multi_agent", str(ctx.exception))
+
+    async def test_an_unlisted_feature_refused_for_another_reason_is_an_error(self):
+        # Not listed (like the aliases) and refused, but not as an unknown field: it may exist.
+        codex = self._codex(listed=CODEX_0179_LISTED, refused=["spawn_csv"], refused_otherwise=["memory_tool"])
+        with self.assertRaises(AppServerError) as ctx:
+            await resolve_banned_features(codex)
+        self.assertIn(FEATURE_BAN_ERROR_TEXT, str(ctx.exception))
+        self.assertIn("memory_tool", str(ctx.exception))
+        self.assertIn("pinned by requirements.toml", str(ctx.exception))
+
+    async def test_a_ban_codex_accepts_but_does_not_apply_is_an_error(self):
+        codex = self._codex(listed=CODEX_0179_LISTED, refused=["spawn_csv"], pinned=["apps"])
+        with self.assertRaises(AppServerError) as ctx:
+            await resolve_banned_features(codex)
+        self.assertIn(FEATURE_BAN_ERROR_TEXT, str(ctx.exception))
+        self.assertIn("apps", str(ctx.exception))
+
+    async def test_refuses_to_guess_when_features_list_fails(self):
+        codex = self._codex(listed=CODEX_0179_LISTED, baseline_exit=3)
+        with self.assertRaises(AppServerError) as ctx:
+            await resolve_banned_features(codex)
+        self.assertIn(FEATURE_BAN_ERROR_TEXT, str(ctx.exception))
+
+    async def test_refuses_to_guess_when_features_list_is_unreadable(self):
+        # Without the listing a refused feature cannot be told from a removed one.
+        codex = self._codex(listed=CODEX_0179_LISTED, refused=["spawn_csv"], garbage=True)
+        with self.assertRaises(AppServerError) as ctx:
+            await resolve_banned_features(codex)
+        self.assertIn(FEATURE_BAN_ERROR_TEXT, str(ctx.exception))
+
+    async def test_a_listed_feature_that_cannot_be_read_back_is_an_error(self):
+        # Valid baseline, but the run with the override prints nothing usable: a listed
+        # feature cannot be confirmed disabled, whereas an alias missing from the list can.
+        codex = self._codex(listed=CODEX_0179_LISTED, refused=["spawn_csv"], garbage_with_overrides=True)
+        with self.assertRaises(AppServerError) as ctx:
+            await resolve_banned_features(codex)
+        self.assertIn(FEATURE_BAN_ERROR_TEXT, str(ctx.exception))
+        self.assertIn("apps", str(ctx.exception))
+        self.assertEqual(await resolve_banned_features(codex, features=("collab", "memory_tool")), ["collab", "memory_tool"])
+
+    async def test_missing_codex_binary_is_an_error(self):
+        with self.assertRaises(AppServerError) as ctx:
+            await resolve_banned_features(os.path.join(self._tmp.name, "no-such-codex"))
+        self.assertIn(FEATURE_BAN_ERROR_TEXT, str(ctx.exception))
+
+    async def test_explicit_feature_list_is_deduplicated_and_checked(self):
+        codex = self._codex(listed=CODEX_0179_LISTED, refused=["spawn_csv"])
+        banned = await resolve_banned_features(codex, features=("apps", "apps", "spawn_csv", "collab"))
+        self.assertEqual(banned, ["apps", "collab"])
+
+    async def test_ban_error_never_falls_back_to_process_mode(self):
+        self.assertFalse(should_fallback_to_process_mode(AppServerError(f"{FEATURE_BAN_ERROR_TEXT}: x")))
+        self.assertTrue(should_fallback_to_process_mode(AppServerError("codex app-server closed stdout")))
+
+
+@unittest.skipUnless(shutil.which("codex"), "codex is not installed")
+class TestRealCodexFeatureBan(unittest.IsolatedAsyncioTestCase):
+    """Checks the probe against the installed Codex, whatever its version."""
+
+    @staticmethod
+    def _accepts(feature):
+        result = subprocess.run(
+            ["codex", "-c", f"features.{feature}=false", "features", "list"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return result.returncode == 0
+
+    async def test_probe_agrees_with_the_installed_codex(self):
+        banned = await resolve_banned_features("codex")
+        self.assertTrue(set(banned) <= set(BANNED_APP_SERVER_FEATURES))
+        for feature in BANNED_APP_SERVER_FEATURES:
+            self.assertEqual(feature in banned, self._accepts(feature), feature)
+
+
+class _EmptyStdout:
+    async def read(self, _size):
+        return b""
+
+
+class TestStartUsesProbedFeatures(unittest.IsolatedAsyncioTestCase):
+    async def test_start_bans_the_probed_features_and_marks_the_environment(self):
+        captured = {}
+
+        async def fake_exec(*cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["env"] = kwargs["env"]
+            return SimpleNamespace(stdin=MagicMock(), stdout=_EmptyStdout(), returncode=0)
+
+        with (
+            patch("mcp_code_review.app_server.list_mcp_server_names_with_retry", new=AsyncMock(return_value=["m"])),
+            patch("mcp_code_review.app_server.resolve_banned_features", new=AsyncMock(return_value=["apps"])),
+            patch("mcp_code_review.app_server.asyncio.create_subprocess_exec", new=fake_exec),
+        ):
+            client = await AppServerClient.start("codex", env={"PATH": "/usr/bin"})
+            await client.close()
+
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[-1], "app-server")
+        self.assertIn("features.apps=false", cmd)
+        self.assertFalse(any(part.startswith("features.") and part != "features.apps=false" for part in cmd))
+        self.assertFalse(any(LEGACY_SPAWN_GUARD_CONFIG_KEY in part for part in cmd))
+        self.assertIn("mcp_servers.m.enabled=false", cmd)
+        self.assertEqual(captured["env"][SPAWN_GUARD_ENV_VAR], SPAWN_GUARD_ENV_VALUE)
+
+    async def test_start_does_not_launch_app_server_when_the_ban_cannot_be_applied(self):
+        launched = AsyncMock()
+        with (
+            patch("mcp_code_review.app_server.list_mcp_server_names_with_retry", new=AsyncMock(return_value=[])),
+            patch(
+                "mcp_code_review.app_server.resolve_banned_features",
+                new=AsyncMock(side_effect=AppServerError(f"{FEATURE_BAN_ERROR_TEXT}: x")),
+            ),
+            patch("mcp_code_review.app_server.asyncio.create_subprocess_exec", new=launched),
+        ):
+            with self.assertRaises(AppServerError):
+                await AppServerClient.start("codex", env={"PATH": "/usr/bin"})
+        launched.assert_not_called()
 
 
 class TestMcpServerNameRetry(unittest.IsolatedAsyncioTestCase):

@@ -200,3 +200,18 @@ args = [
   model read the whole disk (home directory, `~/.ssh`, other repositories), and anything read
   is sent to the model provider. git runs with `GIT_CONFIG_GLOBAL=/dev/null` and
   `GIT_CONFIG_NOSYSTEM=1`, since its config files are outside the readable set.
+- Banned features: the spawned Codex runs with `features.<name>=false` for `apps`, `collab`,
+  `multi_agent`, `multi_agent_v2`, `memory_tool`, `spawn_csv` and `enable_fanout`. Codex refuses a
+  `-c` key it does not know (0.179: "unknown configuration field"), and then `codex app-server` does
+  not start. Each feature is therefore tried first on `codex features list` with the same override:
+  - accepted: the feature is banned, and if `features list` shows it, it must report it disabled;
+  - refused and absent from `features list`: the feature no longer exists in that Codex (removed or
+    renamed), so it is dropped from the command line and named on stderr;
+  - refused although `features list` shows it, or still enabled after the override: the review is
+    refused rather than run with the feature on.
+- Recursion guard: the spawned `codex app-server` has `CODEX_MCP_CODE_REVIEW_SPAWN_GUARD=1` in its
+  environment (an environment variable needs nothing from Codex, which refuses unknown `-c` keys).
+  A review server started below it, directly or through any chain of processes, exits with status 2:
+  it looks for the variable in its own environment and in the environment of its ancestor processes
+  (`/proc/PID/environ` on Linux, `ps -E` on macOS). The former `-c codex_mcp_code_review_spawn_guard=true`
+  marker is still recognised on the command line.
